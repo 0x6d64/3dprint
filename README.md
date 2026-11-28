@@ -62,15 +62,15 @@ Caps and covers for holes, feet and remote controls.
 ### [Gridfinity](projects/gridfinity)
 [Gridfinity](https://gridfinity.xyz/) compatible parts, plus the templates used to make them.
 
-### [Kitchen accessories](projects/kitchen_accessories)
+### [Kitchen accessories](projects/kitchen-accessories)
 Tools, holders and covers for the kitchen.
-* [beverage can cold marker](projects/kitchen_accessories/beer-can-cold-marker): a marker to indicate
+* [beverage can cold marker](projects/kitchen-accessories/beer-can-cold-marker): a marker to indicate
   the coldest can of a beverage in your fridge. _no printables upload yet_
-* [coffee filter holder](projects/kitchen_accessories/coffee-filter-holder): a box shaped
+* [coffee filter holder](projects/kitchen-accessories/coffee-filter-holder): a box shaped
   holder to keep small paper coffee filters ready. See also the
   [project on printables.com](
   https://www.printables.com/model/317254-small-paper-coffee-filter-holder).
-* [sprouting jar](projects/kitchen_accessories/sprouting-jar): a plastic
+* [sprouting jar](projects/kitchen-accessories/sprouting-jar): a plastic
   cover for glass jars that helps with sprouting seeds.
   See also the [project on printables.com](
   https://www.printables.com/model/736427-sprouting-jar)
