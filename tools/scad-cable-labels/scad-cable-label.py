@@ -3,11 +3,15 @@ import concurrent.futures
 import csv
 import datetime as dt
 import io
+import json
 import logging
 import math
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,8 +38,8 @@ class ScadLabel:
 
     def _get_output_path(self, out_dir):
         """Generate output path based on text and diameter value."""
-        filename = f"{self.text.strip().replace(' ', '_')}-{self.diameter_mm}.stl"
-        return Path(out_dir) / filename
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", self.text.strip())
+        return Path(out_dir) / f"{name}-{float(self.diameter_mm)}.stl"
 
     @staticmethod
     def _get_flattened_cmd(cmd_raw):
@@ -50,34 +54,43 @@ class ScadLabel:
                 cmd_flattened.append(item)
         return cmd_flattened
 
-    @staticmethod
-    def _scad_param(key: str, value: str | float | int) -> tuple[str, str]:
-        """Get properly formatted -D value to set variables in script"""
-        if isinstance(value, str):
-            param = f'{key}="{value}"'
-        else:
-            param = f"{key}={value}"
-        return "-D", param
+    def _write_parameter_file(self, path: Path):
+        """
+        Write the values as OpenSCAD parameter set. Unlike "-D" this needs no
+        escaping and keeps non-ASCII characters intact.
+        """
+        parameters = {
+            "text": self.text.strip(),
+            "cable_dia": str(float(self.diameter_mm)),
+            "font": self.font_name,
+        }
+        content = {"fileFormatVersion": "1", "parameterSets": {"label": parameters}}
+        path.write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
 
     def generate_stl(self, output_dir):
         """Generate the STL file, raise RuntimeError if OpenSCAD fails."""
         output_path = self._get_output_path(output_dir)
-        # fmt: off
-        cmd_raw = [
-            "openscad",
-            self._scad_param("text", self.text),
-            self._scad_param("cable_dia", float(self.diameter_mm)),
-            self._scad_param("font", self.font_name),
-            "--enable=textmetrics" if self.enable_textmetrics else None,
-            "-o", output_path,
-            self.scad_file,
-        ]
-        # fmt: on
         logger.info(f"generating {output_path}")
-        ret = subprocess.run(self._get_flattened_cmd(cmd_raw), capture_output=True)
-        if ret.returncode != 0:
-            error = ret.stderr.decode(errors="replace").strip()
-            raise RuntimeError(f"openscad failed ({ret.returncode}): {error}")
+        # OpenSCAD cannot write to non-ASCII paths, so render to a temporary file
+        with tempfile.TemporaryDirectory() as temp_dir:
+            parameter_file = Path(temp_dir) / "label.json"
+            temp_stl = Path(temp_dir) / "label.stl"
+            self._write_parameter_file(parameter_file)
+            # fmt: off
+            cmd_raw = [
+                "openscad",
+                "-p", parameter_file,
+                "-P", "label",
+                "--enable=textmetrics" if self.enable_textmetrics else None,
+                "-o", temp_stl,
+                self.scad_file,
+            ]
+            # fmt: on
+            ret = subprocess.run(self._get_flattened_cmd(cmd_raw), capture_output=True)
+            if ret.returncode != 0:
+                error = ret.stderr.decode(errors="replace").strip()
+                raise RuntimeError(f"openscad failed ({ret.returncode}): {error}")
+            shutil.move(temp_stl, output_path)
 
 
 def parse_diameter(value: str) -> float:
@@ -126,16 +139,25 @@ def handle_csv_input(
 ) -> int:
     logger.info(f"processing file {csv_path}")
     label_instances, failed = [], []
+    outputs = {}  # file name -> label, Windows file names ignore the case
     for line_number, fields in read_csv_rows(csv_path):
         try:
             if len(fields) != 2:
                 raise ValueError(f"expected text and diameter, got {fields}")
             text, diameter = fields
-            label_instances.append(
-                ScadLabel(
-                    text=text, diameter_mm=parse_diameter(diameter), font_name=font
-                )
+            label = ScadLabel(
+                text=text.strip(),
+                diameter_mm=parse_diameter(diameter),
+                font_name=font,
             )
+            file_name = label._get_output_path(output_dir).name
+            other = outputs.setdefault(file_name.casefold(), label)
+            if other is label:
+                label_instances.append(label)
+            elif other == label:
+                logger.warning(f"line {line_number}: duplicate entry skipped")
+            else:
+                raise ValueError(f"{file_name} is already used by {other.text!r}")
         except ValueError as error:
             logger.error(f"line {line_number}: {error}")
             failed.append(f"line {line_number}")
