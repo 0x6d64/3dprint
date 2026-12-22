@@ -1,3 +1,11 @@
+"""
+Archive and delete "input*" folders and gcode files of projects in old month folders.
+
+Expected layout: <basedir>/<year>/<YYYY-MM...>/<project>
+
+    python compress_old_files.py --basedir <folder> --dry-run
+"""
+
 import argparse
 import datetime
 import logging
@@ -11,14 +19,13 @@ import zipfile
 import zlib
 from collections import namedtuple
 from dataclasses import dataclass
-from typing import List, Union
+from typing import Iterator
 
 _log = logging.getLogger(__name__)
-_log.addHandler(logging.StreamHandler())
-_log.setLevel(logging.DEBUG)
 
 FolderDate = namedtuple("FolderDate", ["year", "month"])
 GCODE_SUFFIXES = {".gcode", ".bgcode"}
+DEFAULT_MIN_AGE_MONTHS = 2
 
 
 @dataclass
@@ -37,16 +44,12 @@ class CompressionStats:
         return self.uncompressed - self.compressed
 
     def __add__(self, other: "CompressionStats") -> "CompressionStats":
-        if other == 0:  # happens when we create a sum of the class
-            other = CompressionStats()
         return CompressionStats(
             uncompressed=self.uncompressed + other.uncompressed,
             compressed=self.compressed + other.compressed,
             count=self.count + other.count,
             failed=self.failed + other.failed,
         )
-
-    __radd__ = __add__
 
 
 def remove_readonly(func, path, excinfo_ignored):
@@ -55,7 +58,13 @@ def remove_readonly(func, path, excinfo_ignored):
     func(path)
 
 
-def sizeof_fmt(num: Union[int, float], suffix="B") -> str:
+def _remove_tree(folder: pathlib.Path):
+    # "onerror" is deprecated since python 3.12
+    handler = "onexc" if sys.version_info >= (3, 12) else "onerror"
+    shutil.rmtree(folder, **{handler: remove_readonly})
+
+
+def sizeof_fmt(num: int | float, suffix="B") -> str:
     for unit in ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi"]:
         if abs(num) < 1024.0:
             return f"{num:3.1f}{unit}{suffix}"
@@ -79,9 +88,10 @@ def get_parsed_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--min-age",
-        help="compress from month folders that are this many months old. (default: 2)",
+        help="compress from month folders that are this many months old. "
+        "(default: %(default)s)",
         type=_non_negative_int,
-        default=2,
+        default=DEFAULT_MIN_AGE_MONTHS,
     )
     parser.add_argument(
         "--dry-run",
@@ -89,30 +99,6 @@ def get_parsed_args() -> argparse.Namespace:
         help="only show what would be archived and deleted",
     )
     return parser.parse_args()
-
-
-def _get_old_monthly_folders(
-    basedir: pathlib.Path, min_age_months=1
-) -> List[pathlib.Path]:
-    retval = []
-
-    for year_folder in (x for x in basedir.iterdir() if x.is_dir()):
-        for item in (x for x in year_folder.iterdir() if x.is_dir()):
-            date = _get_date_from_path(item)
-            if not date:
-                continue
-            age_in_months = month_difference(
-                datetime.datetime.now().year,
-                datetime.datetime.now().month,
-                date.year,
-                date.month,
-            )
-            if age_in_months >= min_age_months:
-                _log.info(f"found candidate: {str(item)}")
-                retval.append(item)
-            else:
-                _log.debug(f"item too young: {str(item)}")
-    return retval
 
 
 def month_difference(year_a: int, month_a: int, year_b: int, month_b: int) -> int:
@@ -129,36 +115,50 @@ def month_difference(year_a: int, month_a: int, year_b: int, month_b: int) -> in
     return diff
 
 
-def _get_date_from_path(path: pathlib.Path) -> Union[FolderDate, None]:
+def _get_date_from_path(path: pathlib.Path) -> FolderDate | None:
     folder_pattern = r"(?P<year>[0-9]{4})-(?P<month>1[0-2]|0?[1-9])(?![0-9])"
     match = re.match(folder_pattern, path.name)
+    if not match:
+        return None
+    return FolderDate(year=int(match["year"]), month=int(match["month"]))
 
-    retval = None
-    if match:
-        retval = FolderDate(
-            year=int(match.groupdict().get("year")),
-            month=int(match.groupdict().get("month")),
-        )
-    return retval
+
+def _subfolders(folder: pathlib.Path) -> Iterator[pathlib.Path]:
+    return (x for x in folder.iterdir() if x.is_dir())
+
+
+def _iter_month_folders(
+    basedir: pathlib.Path,
+) -> Iterator[tuple[pathlib.Path, FolderDate]]:
+    for year_folder in _subfolders(basedir):
+        for folder in _subfolders(year_folder):
+            date = _get_date_from_path(folder)
+            if date:
+                yield folder, date
+
+
+def iter_old_projects(
+    basedir: pathlib.Path, min_age_months=DEFAULT_MIN_AGE_MONTHS
+) -> Iterator[pathlib.Path]:
+    today = datetime.date.today()
+    for month_folder, date in _iter_month_folders(basedir):
+        age = month_difference(today.year, today.month, date.year, date.month)
+        if age < min_age_months:
+            _log.debug(f"folder too young: {month_folder}")
+            continue
+        _log.info(f"found candidate: {month_folder}")
+        yield from _subfolders(month_folder)
 
 
 def discover_old_input_directories(
-    basedir: pathlib.Path, min_age_months=2
+    basedir: pathlib.Path, min_age_months=DEFAULT_MIN_AGE_MONTHS
 ) -> list[pathlib.Path]:
-    old_month_folder = _get_old_monthly_folders(
-        basedir=basedir, min_age_months=min_age_months
-    )
-    old_input_folders = []
-    for month_folder in old_month_folder:
-        for project_candidate in month_folder.iterdir():
-            if not project_candidate.is_dir():
-                continue
-            for input_folder_candidate in project_candidate.iterdir():
-                if input_folder_candidate.is_dir() and str(
-                    input_folder_candidate.stem
-                ).startswith("input"):
-                    old_input_folders.append(input_folder_candidate)
-    return old_input_folders
+    return [
+        folder
+        for project in iter_old_projects(basedir, min_age_months)
+        for folder in _subfolders(project)
+        if folder.name.startswith("input")
+    ]
 
 
 def get_folder_size(folder: pathlib.Path) -> int:
@@ -223,14 +223,14 @@ def _compress_and_delete_one_folder(
     _log.debug(
         f"uncompressed: {sizeof_fmt(item_uncompressed)}, compressed: {sizeof_fmt(item_compressed)}"
     )
-    shutil.rmtree(str(item), onerror=remove_readonly)
+    _remove_tree(item)
     return CompressionStats(
         uncompressed=item_uncompressed, compressed=item_compressed, count=1
     )
 
 
 def compress_and_delete_folder(
-    input_list: List[pathlib.Path], dry_run=False
+    input_list: list[pathlib.Path], dry_run=False
 ) -> CompressionStats:
     stats = CompressionStats()
     for item in input_list:
@@ -243,7 +243,7 @@ def compress_and_delete_folder(
 
 
 def compress_input_folders(
-    basedir: pathlib.Path, min_age_months=2, dry_run=False
+    basedir: pathlib.Path, min_age_months=DEFAULT_MIN_AGE_MONTHS, dry_run=False
 ) -> CompressionStats:
     input_dirs_to_compress = discover_old_input_directories(
         basedir, min_age_months=min_age_months
@@ -261,7 +261,7 @@ def _file_fingerprint(path: pathlib.Path) -> tuple[int, int]:
 
 
 def _plan_archive_names(
-    gcode_files: List[pathlib.Path], archive_name: pathlib.Path
+    gcode_files: list[pathlib.Path], archive_name: pathlib.Path
 ) -> dict[pathlib.Path, tuple[str, bool]]:
     """
     map each file to its name in the archive and whether it needs to be added.
@@ -352,35 +352,19 @@ def _archive_and_delete_gcode_in_dir(
 
 
 def compress_and_delete_gcode_files(
-    basedir: pathlib.Path, min_age_months=2, dry_run=False
+    basedir: pathlib.Path, min_age_months=DEFAULT_MIN_AGE_MONTHS, dry_run=False
 ) -> CompressionStats:
-    old_month_folders = _get_old_monthly_folders(basedir, min_age_months=min_age_months)
     stats = CompressionStats()
-    for month_item in old_month_folders:
-        for project__candidate in month_item.iterdir():
-            if not project__candidate.is_dir():
-                continue
-            archive_name = project__candidate.joinpath(
-                f"{project__candidate.name}-gcodearchive.zip"
+    for project in iter_old_projects(basedir, min_age_months):
+        archive_name = project / f"{project.name}-gcodearchive.zip"
+        try:
+            stats += _archive_and_delete_gcode_in_dir(
+                project, archive_name, dry_run=dry_run
             )
-            try:
-                stats += _archive_and_delete_gcode_in_dir(
-                    project__candidate, archive_name, dry_run=dry_run
-                )
-            except Exception:
-                _log.exception(f"failed to compress gcode in: {project__candidate}")
-                stats.failed += 1
+        except Exception:
+            _log.exception(f"failed to compress gcode in: {project}")
+            stats.failed += 1
     return stats
-
-
-def _has_month_folders(basedir: pathlib.Path) -> bool:
-    return any(
-        _get_date_from_path(month)
-        for year in basedir.iterdir()
-        if year.is_dir()
-        for month in year.iterdir()
-        if month.is_dir()
-    )
 
 
 def _summary(label: str, stats: CompressionStats, dry_run: bool) -> str:
@@ -395,7 +379,7 @@ def _summary(label: str, stats: CompressionStats, dry_run: bool) -> str:
 
 def run_main(args: argparse.Namespace) -> int:
     basedir = pathlib.Path(args.basedir)
-    if not _has_month_folders(basedir):
+    if not any(_iter_month_folders(basedir)):
         _log.warning(f"no <year>/<YYYY-MM> folders found in {basedir}")
 
     stats_input_dirs = compress_input_folders(
@@ -412,5 +396,7 @@ def run_main(args: argparse.Namespace) -> int:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="%(message)s")
+    _log.setLevel(logging.DEBUG)
     args = get_parsed_args()
     sys.exit(run_main(args))
