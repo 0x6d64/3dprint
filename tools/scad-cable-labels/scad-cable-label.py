@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import concurrent.futures
 import csv
 import datetime as dt
@@ -96,6 +97,8 @@ def parse_diameter(value: str) -> float:
 
 def _read_text(csv_path: str | Path) -> str:
     data = Path(csv_path).read_bytes()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")  # Excel "Unicode text"
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -103,16 +106,39 @@ def _read_text(csv_path: str | Path) -> str:
         return data.decode("cp1252")
 
 
+def _detect_delimiter(content: str) -> str:
+    """
+    Use the delimiter that splits a line into a text and a valid diameter.
+
+    >>> _detect_delimiter("SCREEN;6,5")
+    ';'
+    >>> _detect_delimiter('"A;B",6.5')
+    ','
+    """
+    for line in content.splitlines():
+        for delimiter in (";", ",", "\t"):
+            fields = next(csv.reader([line], delimiter=delimiter), [])
+            while fields and not fields[-1].strip():
+                fields.pop()
+            if len(fields) == 2:
+                try:
+                    parse_diameter(fields[1])
+                except ValueError:
+                    continue
+                return delimiter
+    return ","
+
+
 def read_csv_rows(csv_path: str | Path) -> list[tuple[int, list[str]]]:
     """
     Return (line number, fields) of all rows that are not blank.
 
-    Semicolon separated files (German Excel) are recognized by the first line.
+    Fields may be separated by comma, semicolon (German Excel) or tab.
     """
     content = _read_text(csv_path)
-    first_line = next((x for x in content.splitlines() if x.strip()), "")
-    delimiter = ";" if ";" in first_line else ","
-    reader = csv.reader(io.StringIO(content, newline=""), delimiter=delimiter)
+    reader = csv.reader(
+        io.StringIO(content, newline=""), delimiter=_detect_delimiter(content)
+    )
     rows = []
     for fields in reader:
         while fields and not fields[-1].strip():  # trailing empty cells
@@ -224,6 +250,8 @@ def get_parsed_args():
     )
     parser.add_argument("text", nargs="*", help="Text of the label")
     args = parser.parse_args()
+    if args.csv and args.text:
+        parser.error("give either a label text or --csv, not both")
     if not args.csv:
         if not " ".join(args.text).strip():
             parser.error("give a label text or --csv")
@@ -250,7 +278,7 @@ def run_main() -> int:
         )
         try:
             label.generate_stl(output_dir)
-        except RuntimeError as error:
+        except (OSError, RuntimeError) as error:
             logger.error(f"label {text!r} failed: {error}")
             return _report(1, [text])
         return _report(1, [])
@@ -258,4 +286,8 @@ def run_main() -> int:
 
 if __name__ == "__main__":
     logger.setLevel(logging.DEBUG)
-    sys.exit(run_main())
+    try:
+        sys.exit(run_main())
+    except (OSError, UnicodeDecodeError) as error:  # e.g. missing CSV file
+        logger.error(error)
+        sys.exit(1)

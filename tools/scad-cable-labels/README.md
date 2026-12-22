@@ -51,15 +51,16 @@ DESKTOP,6.5
 UPS 1,7.0
 ```
 
-Note that the file does not contain a header. Fields are separated by commas, or
-by semicolons as written by a German MS Excel (`SCREEN;6,5`). The first line
-decides which of the two is used. The file should be UTF-8, otherwise it is read
-as cp1252. In CSV mode, the script will use the same font for all labels
+Note that the file does not contain a header. Fields are separated by commas,
+tabs, or semicolons as written by a German MS Excel (`SCREEN;6,5`). The first
+valid line decides which one is used. The file should be UTF-8 (or UTF-16 with a
+byte order mark), otherwise it is read as cp1252. In CSV mode, the script will use the same font for all labels
 produced. See [`labels-to-generate.csv`](labels-to-generate.csv) for an example.
 
 The script exits with code 1 if any label could not be generated.
 
-Note that OpenSCAD silently replaces a font it does not know.
+Note that OpenSCAD silently replaces a font it does not know. Characters missing
+in the font, like emojis, are not reported either.
 
 ## References / License
 
