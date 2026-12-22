@@ -76,6 +76,14 @@ class GcodeTest(TempDirTestCase):
         self.assertTrue(other.exists())
         self.assertEqual({"a.gcode": "a", "b.BGCODE": "b"}, self.read_zip(self.archive))
 
+    def test_archive_can_be_opened_by_windows(self):
+        self.write("a.gcode", "a")
+
+        self.run_compression()
+
+        with zipfile.ZipFile(self.project / self.archive) as arch:
+            self.assertEqual(zipfile.ZIP_DEFLATED, arch.infolist()[0].compress_type)
+
     def test_changed_file_with_same_name_is_kept_as_well(self):
         for content in ("v1", "v2", "v2"):
             self.write("a.gcode", content)

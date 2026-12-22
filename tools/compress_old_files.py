@@ -292,8 +292,8 @@ def _add_to_archive(
     try:
         if archive_name.exists():
             shutil.copyfile(archive_name, temporary)
-        # LZMA: much smaller than deflate, but Windows Explorer cannot extract it
-        with zipfile.ZipFile(temporary, "a", compression=zipfile.ZIP_LZMA) as arch:
+        # deflate, because Windows Explorer cannot extract LZMA
+        with zipfile.ZipFile(temporary, "a", compression=zipfile.ZIP_DEFLATED) as arch:
             for g_file, name in new_files.items():
                 arch.write(g_file, arcname=name)
         _check_archive_for_errors(temporary)
