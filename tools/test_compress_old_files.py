@@ -59,6 +59,23 @@ class InputFolderTest(TempDirTestCase):
         self.assertEqual({"a.stl": "old"}, self.read_zip("input.zip"))
 
 
+class GroupedProjectTest(TempDirTestCase):
+    def test_projects_in_group_folders_are_covered(self):
+        month = self.project.parent
+        for group in ("_stuff", "not-a-group"):
+            project = month / group / "part"
+            (project / "input").mkdir(parents=True)
+            (project / "input" / "a.stl").write_text("a")
+            (project / "a.gcode").write_text("a")
+
+        inputs = cof.compress_input_folders(self.basedir)
+        gcode = cof.compress_and_delete_gcode_files(self.basedir)
+
+        self.assertEqual((1, 1), (inputs.count, gcode.count))
+        self.assertTrue((month / "_stuff" / "part" / "input.zip").exists())
+        self.assertTrue((month / "not-a-group" / "part" / "input").exists())
+
+
 class GcodeTest(TempDirTestCase):
     archive = "box v1.2-gcodearchive.zip"
 

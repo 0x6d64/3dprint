@@ -2,6 +2,8 @@
 Archive and delete "input*" folders and gcode files of projects in old month folders.
 
 Expected layout: <basedir>/<year>/<YYYY-MM...>/<project>
+Projects may be grouped one level deeper in a folder starting with "_":
+<basedir>/<year>/<YYYY-MM...>/_<group>/<project>
 
     python compress_old_files.py --basedir <folder> --dry-run
 """
@@ -147,7 +149,10 @@ def iter_old_projects(
             _log.debug(f"folder too young: {month_folder}")
             continue
         _log.info(f"found candidate: {month_folder}")
-        yield from _subfolders(month_folder)
+        for folder in _subfolders(month_folder):
+            yield folder
+            if folder.name.startswith("_"):  # group of projects
+                yield from _subfolders(folder)
 
 
 def discover_old_input_directories(
