@@ -7,20 +7,17 @@ import re
 import shutil
 import stat
 import zipfile
+import zlib
 from collections import namedtuple
 from dataclasses import dataclass
 from typing import List, Union
-
-"""
-further improvements:
-- complete implementation that compresses old gcode files
-"""
 
 _log = logging.getLogger(__name__)
 _log.addHandler(logging.StreamHandler())
 _log.setLevel(logging.DEBUG)
 
 FolderDate = namedtuple("FolderDate", ["year", "month"])
+GCODE_SUFFIXES = {".gcode", ".bgcode"}
 
 
 @dataclass
@@ -224,31 +221,95 @@ def compress_input_folders(basedir: pathlib.Path, min_age_months=2) -> Compressi
     return stats
 
 
+def _file_fingerprint(path: pathlib.Path) -> tuple[int, int]:
+    size, crc = 0, 0
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            size += len(chunk)
+            crc = zlib.crc32(chunk, crc)
+    return size, crc
+
+
+def _plan_archive_names(
+    gcode_files: List[pathlib.Path], archive_name: pathlib.Path
+) -> dict[pathlib.Path, tuple[str, bool]]:
+    """
+    map each file to its name in the archive and whether it needs to be added.
+    A file with the same name but other content gets a numbered name.
+    """
+    archived = {}
+    if archive_name.exists():
+        with zipfile.ZipFile(archive_name) as arch:
+            archived = {x.filename: (x.file_size, x.CRC) for x in arch.infolist()}
+
+    plan = {}
+    for g_file in gcode_files:
+        fingerprint = _file_fingerprint(g_file)
+        name, number = g_file.name, 1
+        while name in archived and archived[name] != fingerprint:
+            number += 1
+            name = f"{g_file.stem}_{number}{g_file.suffix}"
+        plan[g_file] = (name, name not in archived)
+        archived[name] = fingerprint
+    return plan
+
+
+def _add_to_archive(
+    archive_name: pathlib.Path, new_files: dict[pathlib.Path, str]
+) -> None:
+    """append to a copy, so that a failed run cannot damage the existing archive."""
+    temporary = archive_name.with_name(archive_name.name + ".tmp")
+    try:
+        if archive_name.exists():
+            shutil.copyfile(archive_name, temporary)
+        # LZMA: much smaller than deflate, but Windows Explorer cannot extract it
+        with zipfile.ZipFile(temporary, "a", compression=zipfile.ZIP_LZMA) as arch:
+            for g_file, name in new_files.items():
+                arch.write(g_file, arcname=name)
+        _check_archive_for_errors(temporary)
+        temporary.replace(archive_name)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _remove_file(path: pathlib.Path):
+    try:
+        path.unlink()
+    except PermissionError:  # read-only files on windows
+        remove_readonly(os.unlink, path, None)
+
+
 def _archive_and_delete_gcode_in_dir(
-    input_folder: pathlib.Path, archive_name
+    input_folder: pathlib.Path, archive_name: pathlib.Path
 ) -> CompressionStats:
-    all_gcode_files = list(input_folder.glob("*.{gcode,bgcode}"))
-    all_gcode_sizes = [f.stat().st_size for f in all_gcode_files if f.is_file()]
+    all_gcode_files = sorted(
+        f
+        for f in input_folder.iterdir()
+        if f.is_file() and f.suffix.lower() in GCODE_SUFFIXES
+    )
+    if not all_gcode_files:
+        return CompressionStats()
 
-    if all_gcode_files:
-        with zipfile.ZipFile(archive_name, "a", compression=zipfile.ZIP_LZMA) as arch:
-            files_in_archive = [x.filename for x in arch.filelist]
-            for g_file in all_gcode_files:
-                if g_file.name in files_in_archive:
-                    _log.debug(f"file already present: {g_file.name}")
-                    continue
-                arch.write(g_file, arcname=g_file.name)
-        _check_archive_for_errors(archive_name)
-        s = CompressionStats(
-            uncompressed=sum(all_gcode_sizes),
-            compressed=archive_name.stat().st_size,
-            count=len(all_gcode_files),
-        )
-        for g_file in all_gcode_files:
-            os.remove(g_file)
-    else:  # no gcode file found
-        s = CompressionStats()
+    plan = _plan_archive_names(all_gcode_files, archive_name)
+    new_files = {f: name for f, (name, is_new) in plan.items() if is_new}
+    if new_files:
+        _add_to_archive(archive_name, new_files)
 
+    # only delete what is verifiably in the archive
+    with zipfile.ZipFile(archive_name) as arch:
+        entries = {x.filename: x for x in arch.infolist()}
+    for g_file, (name, _) in plan.items():
+        entry = entries.get(name)
+        if not entry or (entry.file_size, entry.CRC) != _file_fingerprint(g_file):
+            raise RuntimeError(f"{g_file} is not correctly stored in {archive_name}")
+
+    s = CompressionStats(
+        uncompressed=sum(entries[name].file_size for name, _ in plan.values()),
+        compressed=sum(entries[name].compress_size for name, _ in plan.values()),
+        count=len(all_gcode_files),
+    )
+    for g_file in all_gcode_files:
+        _remove_file(g_file)
     return s
 
 
@@ -262,7 +323,7 @@ def compress_and_delete_gcode_files(
             if not project__candidate.is_dir():
                 continue
             archive_name = project__candidate.joinpath(
-                f"{project__candidate.stem}-gcodearchive.zip"
+                f"{project__candidate.name}-gcodearchive.zip"
             )
             c_stat = _archive_and_delete_gcode_in_dir(project__candidate, archive_name)
             compression_stats.append(c_stat)

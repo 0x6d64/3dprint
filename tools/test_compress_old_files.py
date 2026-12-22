@@ -3,6 +3,7 @@ run with: python -m unittest discover -s tools
 """
 
 import pathlib
+import stat
 import tempfile
 import unittest
 import zipfile
@@ -54,6 +55,42 @@ class InputFolderTest(TempDirTestCase):
         self.assertEqual(0, stats.count)
         self.assertTrue(new_file.exists())
         self.assertEqual({"a.stl": "old"}, self.read_zip("input.zip"))
+
+
+class GcodeTest(TempDirTestCase):
+    archive = "box v1.2-gcodearchive.zip"
+
+    def run_compression(self):
+        return cof.compress_and_delete_gcode_files(self.basedir)
+
+    def test_gcode_and_bgcode_are_archived_and_removed(self):
+        files = [self.write("a.gcode", "a"), self.write("b.BGCODE", "b")]
+        other = self.write("model.stl", "s")
+
+        stats = self.run_compression()
+
+        self.assertEqual(2, stats.count)
+        self.assertEqual([False, False], [f.exists() for f in files])
+        self.assertTrue(other.exists())
+        self.assertEqual({"a.gcode": "a", "b.BGCODE": "b"}, self.read_zip(self.archive))
+
+    def test_changed_file_with_same_name_is_kept_as_well(self):
+        for content in ("v1", "v2", "v2"):
+            self.write("a.gcode", content)
+            self.run_compression()
+
+        self.assertFalse((self.project / "a.gcode").exists())
+        self.assertEqual(
+            {"a.gcode": "v1", "a_2.gcode": "v2"}, self.read_zip(self.archive)
+        )
+
+    def test_read_only_file_is_removed(self):
+        g_file = self.write("a.gcode", "a")
+        g_file.chmod(stat.S_IREAD)
+
+        self.run_compression()
+
+        self.assertFalse(g_file.exists())
 
 
 if __name__ == "__main__":
