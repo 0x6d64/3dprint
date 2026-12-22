@@ -6,6 +6,7 @@ import pathlib
 import re
 import shutil
 import stat
+import sys
 import zipfile
 import zlib
 from collections import namedtuple
@@ -25,6 +26,7 @@ class CompressionStats:
     uncompressed: float = 0.0
     compressed: float = 0.0
     count: int = 0
+    failed: int = 0
 
     @property
     def ratio(self):
@@ -41,6 +43,7 @@ class CompressionStats:
             uncompressed=self.uncompressed + other.uncompressed,
             compressed=self.compressed + other.compressed,
             count=self.count + other.count,
+            failed=self.failed + other.failed,
         )
 
     __radd__ = __add__
@@ -60,13 +63,30 @@ def sizeof_fmt(num: Union[int, float], suffix="B") -> str:
     return f"{num:.1f}Yi{suffix}"
 
 
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
 def get_parsed_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--basedir", help="basedir for search", required=True)
+    parser.add_argument(
+        "--basedir",
+        help="folder to search, layout: <basedir>/<year>/<YYYY-MM...>/<project>",
+        required=True,
+    )
     parser.add_argument(
         "--min-age",
-        help="compress from month folders that are this many months old.",
-        type=int,
+        help="compress from month folders that are this many months old. (default: 2)",
+        type=_non_negative_int,
+        default=2,
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="only show what would be archived and deleted",
     )
     return parser.parse_args()
 
@@ -110,8 +130,8 @@ def month_difference(year_a: int, month_a: int, year_b: int, month_b: int) -> in
 
 
 def _get_date_from_path(path: pathlib.Path) -> Union[FolderDate, None]:
-    folder_pattern = "(?P<year>[0-9]{4})-(?P<month>[0-9]{1,2})"
-    match = re.match(folder_pattern, str(path.stem))
+    folder_pattern = r"(?P<year>[0-9]{4})-(?P<month>1[0-2]|0?[1-9])(?![0-9])"
+    match = re.match(folder_pattern, path.name)
 
     retval = None
     if match:
@@ -186,39 +206,49 @@ def _create_verified_archive(folder: pathlib.Path, target: pathlib.Path):
         temporary.unlink(missing_ok=True)
 
 
-def compress_and_delete_folder(input_list: List[pathlib.Path]) -> CompressionStats:
-    size_uncompressed, size_compressed = 0.0, 0.0
-    count = 0
-    for item in input_list:
-        archive_path = item.with_name(item.name + ".zip")
-        if archive_path.exists():
-            _log.warning(f"skipping {item}: {archive_path.name} already exists")
-            continue
-        item_uncompressed = get_folder_size(item)
-        _create_verified_archive(item, archive_path)
+def _compress_and_delete_one_folder(
+    item: pathlib.Path, dry_run: bool
+) -> CompressionStats:
+    archive_path = item.with_name(item.name + ".zip")
+    if archive_path.exists():
+        _log.warning(f"skipping {item}: {archive_path.name} already exists")
+        return CompressionStats()
+    item_uncompressed = get_folder_size(item)
+    if dry_run:
+        _log.info(f"would archive and delete folder: {item}")
+        return CompressionStats(uncompressed=item_uncompressed, count=1)
 
-        item_compressed = archive_path.stat().st_size
-        _log.debug(
-            f"uncompressed: {sizeof_fmt(item_uncompressed)}, compressed: {sizeof_fmt(item_compressed)}"
-        )
-        size_uncompressed += item_uncompressed
-        size_compressed += item_compressed
-        count += 1
-        shutil.rmtree(str(item), onerror=remove_readonly)
-
+    _create_verified_archive(item, archive_path)
+    item_compressed = archive_path.stat().st_size
+    _log.debug(
+        f"uncompressed: {sizeof_fmt(item_uncompressed)}, compressed: {sizeof_fmt(item_compressed)}"
+    )
+    shutil.rmtree(str(item), onerror=remove_readonly)
     return CompressionStats(
-        uncompressed=size_uncompressed,
-        compressed=size_compressed,
-        count=count,
+        uncompressed=item_uncompressed, compressed=item_compressed, count=1
     )
 
 
-def compress_input_folders(basedir: pathlib.Path, min_age_months=2) -> CompressionStats:
+def compress_and_delete_folder(
+    input_list: List[pathlib.Path], dry_run=False
+) -> CompressionStats:
+    stats = CompressionStats()
+    for item in input_list:
+        try:
+            stats += _compress_and_delete_one_folder(item, dry_run)
+        except Exception:
+            _log.exception(f"failed to compress folder: {item}")
+            stats.failed += 1
+    return stats
+
+
+def compress_input_folders(
+    basedir: pathlib.Path, min_age_months=2, dry_run=False
+) -> CompressionStats:
     input_dirs_to_compress = discover_old_input_directories(
         basedir, min_age_months=min_age_months
     )
-    stats = compress_and_delete_folder(input_dirs_to_compress)
-    return stats
+    return compress_and_delete_folder(input_dirs_to_compress, dry_run=dry_run)
 
 
 def _file_fingerprint(path: pathlib.Path) -> tuple[int, int]:
@@ -280,7 +310,7 @@ def _remove_file(path: pathlib.Path):
 
 
 def _archive_and_delete_gcode_in_dir(
-    input_folder: pathlib.Path, archive_name: pathlib.Path
+    input_folder: pathlib.Path, archive_name: pathlib.Path, dry_run=False
 ) -> CompressionStats:
     all_gcode_files = sorted(
         f
@@ -289,6 +319,14 @@ def _archive_and_delete_gcode_in_dir(
     )
     if not all_gcode_files:
         return CompressionStats()
+
+    if dry_run:
+        for g_file in all_gcode_files:
+            _log.info(f"would archive and delete file: {g_file}")
+        return CompressionStats(
+            uncompressed=sum(f.stat().st_size for f in all_gcode_files),
+            count=len(all_gcode_files),
+        )
 
     plan = _plan_archive_names(all_gcode_files, archive_name)
     new_files = {f: name for f, (name, is_new) in plan.items() if is_new}
@@ -314,10 +352,10 @@ def _archive_and_delete_gcode_in_dir(
 
 
 def compress_and_delete_gcode_files(
-    basedir: pathlib.Path, min_age_months=2
+    basedir: pathlib.Path, min_age_months=2, dry_run=False
 ) -> CompressionStats:
     old_month_folders = _get_old_monthly_folders(basedir, min_age_months=min_age_months)
-    compression_stats = []
+    stats = CompressionStats()
     for month_item in old_month_folders:
         for project__candidate in month_item.iterdir():
             if not project__candidate.is_dir():
@@ -325,29 +363,54 @@ def compress_and_delete_gcode_files(
             archive_name = project__candidate.joinpath(
                 f"{project__candidate.name}-gcodearchive.zip"
             )
-            c_stat = _archive_and_delete_gcode_in_dir(project__candidate, archive_name)
-            compression_stats.append(c_stat)
-    return sum(compression_stats, CompressionStats())
+            try:
+                stats += _archive_and_delete_gcode_in_dir(
+                    project__candidate, archive_name, dry_run=dry_run
+                )
+            except Exception:
+                _log.exception(f"failed to compress gcode in: {project__candidate}")
+                stats.failed += 1
+    return stats
 
 
-def run_main(args: argparse.Namespace):
+def _has_month_folders(basedir: pathlib.Path) -> bool:
+    return any(
+        _get_date_from_path(month)
+        for year in basedir.iterdir()
+        if year.is_dir()
+        for month in year.iterdir()
+        if month.is_dir()
+    )
+
+
+def _summary(label: str, stats: CompressionStats, dry_run: bool) -> str:
+    if dry_run:
+        return f"{label}: would archive {stats.count} ({sizeof_fmt(stats.uncompressed)})"
+    return (
+        f"{label}: {stats.count} archived, {stats.failed} failed, "
+        f"compressed to {sizeof_fmt(stats.compressed)}, "
+        f"ratio: {100 * (stats.ratio or 0.0):.1f}% ({sizeof_fmt(stats.saved)} saved)"
+    )
+
+
+def run_main(args: argparse.Namespace) -> int:
     basedir = pathlib.Path(args.basedir)
+    if not _has_month_folders(basedir):
+        _log.warning(f"no <year>/<YYYY-MM> folders found in {basedir}")
 
-    min_age_months = int(args.min_age) if args.min_age else 2
-
-    stats_input_dirs = compress_input_folders(basedir, min_age_months=min_age_months)
+    stats_input_dirs = compress_input_folders(
+        basedir, min_age_months=args.min_age, dry_run=args.dry_run
+    )
     stats_gcode_files = compress_and_delete_gcode_files(
-        basedir, min_age_months=min_age_months
+        basedir, min_age_months=args.min_age, dry_run=args.dry_run
     )
 
-    stats = stats_input_dirs + stats_gcode_files
+    _log.info(_summary("input folders", stats_input_dirs, args.dry_run))
+    _log.info(_summary("gcode files", stats_gcode_files, args.dry_run))
 
-    _log.info(
-        f"found {stats.count} items, compressed to {sizeof_fmt(stats.compressed)}, "
-        f"ratio: {100 * stats.ratio if stats.ratio else 0.0:2.3}% ({sizeof_fmt(stats.saved)} saved)"
-    )
+    return 1 if (stats_input_dirs + stats_gcode_files).failed else 0
 
 
 if __name__ == "__main__":
     args = get_parsed_args()
-    run_main(args)
+    sys.exit(run_main(args))

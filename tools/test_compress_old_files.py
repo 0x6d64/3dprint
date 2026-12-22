@@ -2,11 +2,13 @@
 run with: python -m unittest discover -s tools
 """
 
+import datetime
 import pathlib
 import stat
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import compress_old_files as cof
 
@@ -91,6 +93,60 @@ class GcodeTest(TempDirTestCase):
         self.run_compression()
 
         self.assertFalse(g_file.exists())
+
+
+class RunTest(TempDirTestCase):
+    def run_main(self, *extra: str) -> int:
+        argv = ["x", "--basedir", str(self.basedir), *extra]
+        with mock.patch("sys.argv", argv):
+            return cof.run_main(cof.get_parsed_args())
+
+    def snapshot(self):
+        return sorted(p.relative_to(self.basedir) for p in self.basedir.rglob("*"))
+
+    def test_dry_run_changes_nothing(self):
+        self.write("input/a.stl", "a")
+        self.write("a.gcode", "a")
+        before = self.snapshot()
+
+        self.assertEqual(0, self.run_main("--dry-run"))
+
+        self.assertEqual(before, self.snapshot())
+
+    def test_failure_keeps_source_and_continues(self):
+        source = self.write("input/a.stl", "a")
+        g_file = self.write("a.gcode", "a")
+
+        with mock.patch.object(
+            cof, "_write_folder_archive", side_effect=OSError("boom")
+        ):
+            self.assertEqual(1, self.run_main())
+
+        self.assertTrue(source.exists())
+        self.assertFalse((self.project / "input.zip").exists())
+        self.assertFalse(g_file.exists())
+
+    def test_min_age_zero_includes_current_month(self):
+        today = datetime.date.today()
+        current = self.basedir / str(today.year) / f"{today:%Y-%m}" / "p"
+        current.mkdir(parents=True)
+        g_file = current / "a.gcode"
+        g_file.write_text("a")
+
+        self.run_main()
+        self.assertTrue(g_file.exists())
+        self.run_main("--min-age", "0")
+        self.assertFalse(g_file.exists())
+
+    def test_negative_min_age_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            self.run_main("--min-age", "-1")
+
+    def test_month_folder_names(self):
+        for name in ("2023-1", "2023-01", "2023-12 xmas"):
+            self.assertIsNotNone(cof._get_date_from_path(pathlib.Path(name)), name)
+        for name in ("2023-0", "2023-13", "2023-045", "misc"):
+            self.assertIsNone(cof._get_date_from_path(pathlib.Path(name)), name)
 
 
 if __name__ == "__main__":
