@@ -2,7 +2,7 @@ import argparse
 import concurrent.futures
 import csv
 import datetime as dt
-import json
+import io
 import logging
 import math
 import os
@@ -80,32 +80,65 @@ class ScadLabel:
             raise RuntimeError(f"openscad failed ({ret.returncode}): {error}")
 
 
+def parse_diameter(value: str) -> float:
+    """
+    Accept a decimal point or a decimal comma.
+
+    >>> parse_diameter(" 6,5 ")
+    6.5
+    """
+    return float(value.strip().replace(",", "."))
+
+
+def _read_text(csv_path: str | Path) -> str:
+    data = Path(csv_path).read_bytes()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        logger.warning(f"{csv_path} is not UTF-8, reading it as cp1252")
+        return data.decode("cp1252")
+
+
+def read_csv_rows(csv_path: str | Path) -> list[tuple[int, list[str]]]:
+    """
+    Return (line number, fields) of all rows that are not blank.
+
+    Semicolon separated files (German Excel) are recognized by the first line.
+    """
+    content = _read_text(csv_path)
+    first_line = next((x for x in content.splitlines() if x.strip()), "")
+    delimiter = ";" if ";" in first_line else ","
+    reader = csv.reader(io.StringIO(content, newline=""), delimiter=delimiter)
+    rows = []
+    for fields in reader:
+        while fields and not fields[-1].strip():  # trailing empty cells
+            fields.pop()
+        if fields:
+            rows.append((reader.line_num, fields))
+    return rows
+
+
 def handle_csv_input(
     csv_path: str | Path,
     font: str,
     output_dir: str,
     threads: int = min(os.cpu_count() or 1, 32),
 ) -> int:
-    with open(csv_path) as fp:
-        logger.info(f"processing file {csv_path}")
-        sniffed_dialect = csv.Sniffer().sniff(fp.read(1024))
-        fp.seek(0)
-        reader = csv.DictReader(
-            fp, fieldnames=("text", "diameter"), dialect=sniffed_dialect
-        )
-        label_instances, failed = [], []
-        for c_line in reader:
-            try:
-                label_instances.append(
-                    ScadLabel(
-                        text=c_line["text"] or "",
-                        diameter_mm=c_line["diameter"],
-                        font_name=font,
-                    )
+    logger.info(f"processing file {csv_path}")
+    label_instances, failed = [], []
+    for line_number, fields in read_csv_rows(csv_path):
+        try:
+            if len(fields) != 2:
+                raise ValueError(f"expected text and diameter, got {fields}")
+            text, diameter = fields
+            label_instances.append(
+                ScadLabel(
+                    text=text, diameter_mm=parse_diameter(diameter), font_name=font
                 )
-            except (TypeError, ValueError) as error:
-                logger.error(f"line {reader.line_num}: {error}")
-                failed.append(f"line {reader.line_num}")
+            )
+        except ValueError as error:
+            logger.error(f"line {line_number}: {error}")
+            failed.append(f"line {line_number}")
     total = len(label_instances) + len(failed)
     logger.info(f"found {total} entries")
 
