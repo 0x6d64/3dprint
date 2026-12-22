@@ -27,7 +27,6 @@ class ScadLabel:
     diameter_mm: float
     font_name: str
     scad_file = Path(__file__).resolve().parent / "cable-label.scad"
-    enable_textmetrics = True  # needs to be True for the label generator
 
     def __post_init__(self):
         if not self.text.strip():
@@ -40,19 +39,6 @@ class ScadLabel:
         """Generate output path based on text and diameter value."""
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", self.text.strip())
         return Path(out_dir) / f"{name}-{float(self.diameter_mm)}.stl"
-
-    @staticmethod
-    def _get_flattened_cmd(cmd_raw):
-        """Transform nested list of parameters into a flat list for subprocess.run."""
-        cmd_flattened = []
-        for item in cmd_raw:
-            if not item:  # drop None elements from input
-                continue
-            if isinstance(item, (list, tuple)):
-                cmd_flattened.extend(item)
-            else:
-                cmd_flattened.append(item)
-        return cmd_flattened
 
     def _write_parameter_file(self, path: Path):
         """
@@ -77,19 +63,24 @@ class ScadLabel:
             temp_stl = Path(temp_dir) / "label.stl"
             self._write_parameter_file(parameter_file)
             # fmt: off
-            cmd_raw = [
+            cmd = [
                 "openscad",
                 "-p", parameter_file,
                 "-P", "label",
-                "--enable=textmetrics" if self.enable_textmetrics else None,
+                "--enable=textmetrics",  # needed by the label generator
                 "-o", temp_stl,
                 self.scad_file,
             ]
             # fmt: on
-            ret = subprocess.run(self._get_flattened_cmd(cmd_raw), capture_output=True)
+            ret = subprocess.run(cmd, capture_output=True)
             if ret.returncode != 0:
                 error = ret.stderr.decode(errors="replace").strip()
                 raise RuntimeError(f"openscad failed ({ret.returncode}): {error}")
+            if b"font size too big" in ret.stderr:
+                logger.warning(
+                    f"label {self.text!r}: font size too big for the cable, "
+                    "the label was widened"
+                )
             shutil.move(temp_stl, output_path)
 
 

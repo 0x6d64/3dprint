@@ -4,6 +4,11 @@ Idea: call a command line tool with a few parameters, get STL files that are
 ready to slice. If more than 1 label is needed, read a simple list and generate
 all labels on that list.
 
+## Requirements
+
+OpenSCAD must be on the `PATH` and support `textmetrics`, which currently means
+a development snapshot.
+
 ## Usage
 
 Run the script with the parameter `--help` to get usage information:
@@ -46,10 +51,15 @@ DESKTOP,6.5
 UPS 1,7.0
 ```
 
-Note that the file does not contain a header. The script will try to "guess" the
-dialect of CSV file used even if the file does not comply with RFC 4180
-(looking at you, MS Excel!). In CSV mode, the script will use the same font for 
-all labels produced.
+Note that the file does not contain a header. Fields are separated by commas, or
+by semicolons as written by a German MS Excel (`SCREEN;6,5`). The first line
+decides which of the two is used. The file should be UTF-8, otherwise it is read
+as cp1252. In CSV mode, the script will use the same font for all labels
+produced. See [`labels-to-generate.csv`](labels-to-generate.csv) for an example.
+
+The script exits with code 1 if any label could not be generated.
+
+Note that OpenSCAD silently replaces a font it does not know.
 
 ## References / License
 
