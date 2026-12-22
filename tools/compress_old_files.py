@@ -158,29 +158,61 @@ def _check_archive_for_errors(a: pathlib.Path):
             _log.debug(f"success: {str(a)}")
 
 
+def _write_folder_archive(folder: pathlib.Path, archive_path: pathlib.Path):
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as arch:
+        for root, dirs, files in os.walk(folder):
+            for name in sorted(dirs) + sorted(files):
+                path = pathlib.Path(root, name)
+                arch.write(path, arcname=path.relative_to(folder).as_posix())
+
+
+def _check_archive_is_complete(folder: pathlib.Path, archive_path: pathlib.Path):
+    """every file of the folder must be in the archive with the same size."""
+    with zipfile.ZipFile(archive_path) as arch:
+        archived = {x.filename: x.file_size for x in arch.infolist()}
+    for f in folder.rglob("*"):
+        name = f.relative_to(folder).as_posix()
+        if f.is_file() and archived.get(name) != f.stat().st_size:
+            raise RuntimeError(f"{name} is missing or incomplete in {archive_path}")
+
+
+def _create_verified_archive(folder: pathlib.Path, target: pathlib.Path):
+    """build the archive under a temporary name, so that a failed run never
+    leaves a partial file under the final name."""
+    temporary = target.with_name(target.name + ".tmp")
+    try:
+        _write_folder_archive(folder, temporary)
+        _check_archive_for_errors(temporary)
+        _check_archive_is_complete(folder, temporary)
+        temporary.rename(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def compress_and_delete_folder(input_list: List[pathlib.Path]) -> CompressionStats:
     size_uncompressed, size_compressed = 0.0, 0.0
+    count = 0
     for item in input_list:
-        archive_path = pathlib.Path(
-            shutil.make_archive(
-                str(item), format="zip", root_dir=str(item), logger=_log
-            )
-        )
-        _check_archive_for_errors(archive_path)
-
+        archive_path = item.with_name(item.name + ".zip")
+        if archive_path.exists():
+            _log.warning(f"skipping {item}: {archive_path.name} already exists")
+            continue
         item_uncompressed = get_folder_size(item)
-        item_compressed = pathlib.Path(archive_path).stat().st_size
+        _create_verified_archive(item, archive_path)
+
+        item_compressed = archive_path.stat().st_size
         _log.debug(
             f"uncompressed: {sizeof_fmt(item_uncompressed)}, compressed: {sizeof_fmt(item_compressed)}"
         )
         size_uncompressed += item_uncompressed
         size_compressed += item_compressed
+        count += 1
         shutil.rmtree(str(item), onerror=remove_readonly)
 
     return CompressionStats(
         uncompressed=size_uncompressed,
         compressed=size_compressed,
-        count=len(input_list) if input_list else 0,
+        count=count,
     )
 
 
